@@ -1,0 +1,5 @@
+/firmware/
+/Q6-Control
+*.bin
+*.tar.gz
+__pycache__/
