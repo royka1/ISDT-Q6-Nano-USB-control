@@ -52,6 +52,10 @@ Only model `Q6nanoB` (sold as Q6 Nano) with firmware 1.2.0.11. The uploader refu
 
 ![Dashboard with simulated data](q6-preview.png)
 
+## Demo DC power
+
+https://drive.google.com/file/d/1w0hhp--6h-EbkMdUV2ru16Z4mww7Hp_N
+
 ## Documentation
 
 - [App guide and stock USB messages](q6/README.md)
