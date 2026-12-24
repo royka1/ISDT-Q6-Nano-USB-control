@@ -62,3 +62,7 @@ Only model `Q6nanoB` (sold as Q6 Nano) with firmware 1.2.0.11. The uploader refu
 The firmware belongs to ISDT. It is not part of this repository's source and is only attached to releases. The stock file is identical to [ISDT's own download](https://www.isdt.co/down/firmwares/Q6NanoB/Firmware.fwd) at the time of release. The modified file is that same image plus the patch in `q6/extension`.
 
 [Open-ISDT-Firmware-Uploader](https://github.com/noXi89/Open-ISDT-Firmware-Uploader) helped in understanding the upload protocol.
+
+## License
+
+The code in this repository is available under the [MIT License](LICENSE). That does not cover ISDT's firmware, including the parts of it in the modified `.fwd` file.
