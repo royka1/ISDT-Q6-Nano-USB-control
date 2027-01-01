@@ -15,6 +15,8 @@ Only model `Q6nanoB` (sold as Q6 Nano) with firmware 1.2.0.11. The uploader refu
 
 ## Install
 
+On Windows follow [WINDOWS.md](WINDOWS.md) instead.
+
 1. Install the build tools: a C++20 compiler, Make, pkg-config, Qt 6 Widgets development files and Python 3.
    - Debian, Ubuntu: `sudo apt install g++ make pkg-config qt6-base-dev python3`
    - Fedora: `sudo dnf install gcc-c++ make pkgconf qt6-qtbase-devel python3`

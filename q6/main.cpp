@@ -3,6 +3,9 @@
 #include "program.h"
 #include <cmath>
 #include <iostream>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 using namespace q6;
 static QString volts(int mv) { return QString::number(mv / 1000., 'f', 3); }
@@ -716,7 +719,26 @@ static void tests() {
     expect(Plan{0, 1, 4, 4205, 1500}.rounded() == Plan{0, 1, 4, 4200, 1500} && Plan{0, 1, 4, 4200, 1500}.valid() &&
            !Plan{0, 1, 4, 4210, 1500}.valid() && !Plan{3, 0, 0, 9050, 1500}.valid() && !Plan{3, 0, 0, 9000, 5100}.valid());
 }
+#ifdef _WIN32
+// The program is built without a console. Borrow the one it was started from, unless output is redirected.
+static void useConsole() {
+    qputenv("QT_FORCE_STDERR_LOGGING", "1");
+    qputenv("QT_QPA_FONTDIR", qgetenv("SystemRoot") + "\\Fonts"); // for the windowless modes
+    if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) != FILE_TYPE_UNKNOWN ||
+        !AttachConsole(ATTACH_PARENT_PROCESS))
+        return;
+    FILE *f;
+    freopen_s(&f, "CONOUT$", "w", stdout);
+    freopen_s(&f, "CONOUT$", "w", stderr);
+    std::cout.clear();
+    std::cerr.clear();
+}
+#endif
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    if (argc > 1)
+        useConsole();
+#endif
     QStringList args;
     for (int i = 1; i < argc; i++)
         args << argv[i];
@@ -741,6 +763,10 @@ int main(int argc, char **argv) {
     if (check || self || preview || labTest)
         qputenv("QT_QPA_PLATFORM", "offscreen");
     QApplication app(argc, argv);
+#ifdef _WIN32
+    QFont::insertSubstitution("Roboto", "Segoe UI"); // Windows does not ship Roboto
+    app.setFont(QFont("Segoe UI", 9));
+#endif
     app.setStyle("Fusion");
     app.setApplicationName("Q6 Control");
     if (lab || program) {

@@ -5,6 +5,18 @@
 #include <cstdio>
 
 namespace q6 {
+// The folder that holds q6/extension. On Windows the program sits in a subfolder next to its Qt files.
+inline QString sourceDir() {
+    QDir dir(QCoreApplication::applicationDirPath());
+    for (int i = 0; i < 4; ++i) {
+        if (dir.exists("q6/extension/emulate.py"))
+            return dir.path();
+        if (!dir.cdUp())
+            break;
+    }
+    return QCoreApplication::applicationDirPath();
+}
+
 // Draw a chevron even when the desktop style has no drop-down icon.
 class ProgramField : public QComboBox {
     void paintEvent(QPaintEvent *event) override {
@@ -508,11 +520,16 @@ class Program : public QWidget {
         try {
             if (offline) {
                 QString python = qEnvironmentVariable("Q6_PYTHON");
-                auto local = QDir::homePath() + "/.local/share/rea-tools/pwntools-venv/bin/python";
+#ifdef _WIN32
+                auto local = sourceDir() + "/.venv/Scripts/python.exe", common = QString("python");
+#else
+                auto local = QDir::homePath() + "/.local/share/rea-tools/pwntools-venv/bin/python",
+                     common = QString("python3");
+#endif
                 if (python.isEmpty())
-                    python = QFileInfo::exists(local) ? local : "python3";
+                    python = QFileInfo::exists(local) ? local : common;
                 lab.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-                lab.start(python, {"-B", QCoreApplication::applicationDirPath() + "/q6/extension/emulate.py",
+                lab.start(python, {"-B", sourceDir() + "/q6/extension/emulate.py",
                                    "--stdio"});
             } else
                 usb.open();

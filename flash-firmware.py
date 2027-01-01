@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack, check and upload ISDT .fwd firmware over USB HID on Linux.
+"""Pack, check and upload ISDT .fwd firmware over USB HID on Linux and Windows.
 
   flash-firmware.py info                    read model/version from the charger (read-only)
   flash-firmware.py check FILE.fwd          decrypt and validate a package
@@ -13,13 +13,18 @@ The package format and command order are those of the vendor's ISD Go 1.0.9475
 AppCheckSumCmd, RebootToAppCmd). Unlike ISD Go, this refuses other models.
 """
 import argparse
-import fcntl
 import os
 from pathlib import Path
 import select
 import struct
 import sys
 import time
+
+if os.name == 'nt':
+    import ctypes
+    from ctypes import wintypes
+else:
+    import fcntl
 
 M32 = 0xFFFFFFFF
 HEADER = struct.Struct('<8I')      # key, checksum, app addr, data addr, app size, data size, baud, baud
@@ -180,6 +185,143 @@ class HidPort:
 
     def close(self):
         os.close(self.fd)
+
+
+if os.name == 'nt':
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    setupapi = ctypes.WinDLL('setupapi', use_last_error=True)
+    hid = ctypes.WinDLL('hid', use_last_error=True)
+    HANDLE, DWORD, BOOL, PTR = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, ctypes.c_void_p
+    INVALID_HANDLE = HANDLE(-1).value
+    IO_INCOMPLETE, IO_PENDING, SHARING_VIOLATION = 996, 997, 32
+
+    class Guid(ctypes.Structure):
+        _fields_ = [('a', DWORD), ('b', wintypes.WORD), ('c', wintypes.WORD), ('d', ctypes.c_ubyte * 8)]
+
+    class Interface(ctypes.Structure):
+        _fields_ = [('size', DWORD), ('guid', Guid), ('flags', DWORD), ('reserved', ctypes.c_size_t)]
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [('internal', ctypes.c_size_t), ('high', ctypes.c_size_t), ('offset', DWORD),
+                    ('offset_high', DWORD), ('event', HANDLE)]
+
+    class Caps(ctypes.Structure):
+        _fields_ = [('usage', wintypes.USHORT), ('page', wintypes.USHORT), ('input', wintypes.USHORT),
+                    ('output', wintypes.USHORT), ('feature', wintypes.USHORT), ('rest', wintypes.USHORT * 27)]
+
+    for function, result, arguments in (
+            (kernel32.CreateFileW, HANDLE, (wintypes.LPCWSTR, DWORD, DWORD, PTR, DWORD, DWORD, HANDLE)),
+            (kernel32.CreateEventW, HANDLE, (PTR, BOOL, BOOL, wintypes.LPCWSTR)),
+            (kernel32.ReadFile, BOOL, (HANDLE, PTR, DWORD, PTR, PTR)),
+            (kernel32.WriteFile, BOOL, (HANDLE, PTR, DWORD, PTR, PTR)),
+            (kernel32.GetOverlappedResult, BOOL, (HANDLE, PTR, PTR, BOOL)),
+            (kernel32.WaitForSingleObject, DWORD, (HANDLE, DWORD)),
+            (kernel32.CancelIoEx, BOOL, (HANDLE, PTR)),
+            (kernel32.CloseHandle, BOOL, (HANDLE,)),
+            (hid.HidD_GetHidGuid, None, (PTR,)),
+            (hid.HidD_GetPreparsedData, wintypes.BOOLEAN, (HANDLE, PTR)),
+            (hid.HidD_FreePreparsedData, wintypes.BOOLEAN, (PTR,)),
+            (hid.HidP_GetCaps, ctypes.c_long, (PTR, PTR)),
+            (setupapi.SetupDiGetClassDevsW, HANDLE, (PTR, wintypes.LPCWSTR, HANDLE, DWORD)),
+            (setupapi.SetupDiEnumDeviceInterfaces, BOOL, (HANDLE, PTR, PTR, DWORD, PTR)),
+            (setupapi.SetupDiGetDeviceInterfaceDetailW, BOOL, (HANDLE, PTR, PTR, DWORD, PTR, PTR)),
+            (setupapi.SetupDiDestroyDeviceInfoList, BOOL, (HANDLE,))):
+        function.restype, function.argtypes = result, arguments
+
+    def hid_paths():
+        """Interface paths of all connected HID devices. Opens none of them."""
+        guid = Guid()
+        hid.HidD_GetHidGuid(ctypes.byref(guid))
+        found = setupapi.SetupDiGetClassDevsW(ctypes.byref(guid), None, None, 0x12)  # present, interfaces
+        if found == INVALID_HANDLE:
+            raise Error('Windows did not list the HID devices.')
+        paths, item = [], Interface(size=ctypes.sizeof(Interface))
+        try:
+            while setupapi.SetupDiEnumDeviceInterfaces(found, None, ctypes.byref(guid), len(paths),
+                                                       ctypes.byref(item)):
+                need = DWORD()
+                setupapi.SetupDiGetDeviceInterfaceDetailW(found, ctypes.byref(item), None, 0,
+                                                          ctypes.byref(need), None)
+                detail = ctypes.create_string_buffer(max(need.value, 8))
+                struct.pack_into('<I', detail, 0, 8 if ctypes.sizeof(PTR) == 8 else 6)
+                ok = setupapi.SetupDiGetDeviceInterfaceDetailW(found, ctypes.byref(item), detail, need, None, None)
+                paths.append(detail.raw[4:].decode('utf-16-le').split('\0')[0] if ok else '')
+        finally:
+            setupapi.SetupDiDestroyDeviceInfoList(found)
+        return paths
+
+    class WindowsHidPort(HidPort):
+        """Same interface over overlapped I/O. One read stays outstanding between calls."""
+        @staticmethod
+        def _open():
+            found = [p for p in hid_paths() if 'hid#vid_28e9&pid_028a' in p.lower()]
+            if len(found) != 1:
+                raise Error('No charger found on USB.' if not found else 'More than one charger connected.')
+            # Share mode 0: nobody else may talk to the charger meanwhile.
+            fd = kernel32.CreateFileW(found[0], 0xC0000000, 0, None, 3, 0x40000000, None)
+            if fd == INVALID_HANDLE:
+                code = ctypes.get_last_error()
+                if code == SHARING_VIOLATION:
+                    raise Error('Another program is using the charger. Close Q6-Control and ISD Go.')
+                raise Error(f'Cannot open the charger: {ctypes.FormatError(code)}')
+            parsed, caps = PTR(), Caps()
+            if hid.HidD_GetPreparsedData(fd, ctypes.byref(parsed)):
+                hid.HidP_GetCaps(parsed, ctypes.byref(caps))
+                hid.HidD_FreePreparsedData(parsed)
+            if (caps.page, caps.usage, caps.input, caps.output, caps.feature) != (1, 0, 64, 64, 0):
+                kernel32.CloseHandle(fd)
+                raise Error('USB report layout does not match the Q6 Nano B.')
+            return fd
+
+        def __init__(self, wait=0.0):
+            super().__init__(wait)
+            self._prepare()
+
+        def _prepare(self):
+            self.waiting = False
+            self.buffer = ctypes.create_string_buffer(64)
+            self.incoming, self.outgoing = (
+                Overlapped(event=kernel32.CreateEventW(None, True, False, None)) for _ in range(2))
+
+        def _finish(self, operation, wait):
+            count = DWORD()
+            if not kernel32.GetOverlappedResult(self.fd, ctypes.byref(operation), ctypes.byref(count), wait):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return count.value
+
+        def write(self, report):
+            if not kernel32.WriteFile(self.fd, report, len(report), None, ctypes.byref(self.outgoing)) \
+                    and ctypes.get_last_error() != IO_PENDING:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if kernel32.WaitForSingleObject(self.outgoing.event, 5000):
+                kernel32.CancelIoEx(self.fd, ctypes.byref(self.outgoing))
+            if self._finish(self.outgoing, True) != len(report):
+                raise Error('Short USB write.')
+
+        def read(self, timeout):
+            if not self.waiting:
+                if not kernel32.ReadFile(self.fd, self.buffer, 64, None, ctypes.byref(self.incoming)) \
+                        and ctypes.get_last_error() != IO_PENDING:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.waiting = True
+            if kernel32.WaitForSingleObject(self.incoming.event, int(max(timeout, 0) * 1000 + 0.999)):
+                return None
+            self.waiting = False
+            return self.buffer.raw[:self._finish(self.incoming, False)]
+
+        def close(self):
+            if self.waiting:
+                # Windows owns the buffer until the cancelled read has really ended.
+                kernel32.CancelIoEx(self.fd, ctypes.byref(self.incoming))
+                try:
+                    self._finish(self.incoming, True)
+                except OSError:
+                    pass
+                self.waiting = False
+            for handle in (self.fd, self.incoming.event, self.outgoing.event):
+                kernel32.CloseHandle(handle)
+
+    HidPort = WindowsHidPort
 
 
 class Link:

@@ -1,5 +1,8 @@
 #pragma once
 #include "protocol.h"
+#ifdef _WIN32
+#include "usb_win.h"
+#else
 #include <linux/hidraw.h>
 #include <sys/ioctl.h>
 #include <sys/file.h>
@@ -100,3 +103,4 @@ class Usb : public QObject {
     }
 };
 } // namespace q6
+#endif

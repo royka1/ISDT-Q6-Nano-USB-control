@@ -1,3 +1,6 @@
+#ifdef _WIN32
+#include "transport_test_win.h"
+#else
 // Feed full 64-byte reports through the production read/write loop. No USB access.
 #include <sys/socket.h>
 namespace q6 {
@@ -65,3 +68,4 @@ void testTransport() {
     require(!panel.linked, "USB disconnect was not detected");
 }
 } // namespace q6
+#endif
