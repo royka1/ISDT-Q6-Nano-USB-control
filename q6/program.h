@@ -1,6 +1,7 @@
 #pragma once
 #include "usb.h"
 #include "plans.h"
+#include "history.h"
 #include <QtWidgets>
 #include <cstdio>
 
@@ -53,7 +54,9 @@ class Program : public QWidget {
     bool reread = false; // read the program tables again
     bool leaving = false; // close the window once the output is off
     int seq = 0, catalogIndex = 0, step = 0;
-    QElapsedTimer since;
+    QElapsedTimer since, uptime;
+    History *history;
+    QLabel *extremes;
     std::array<std::array<Plan, 3>, 7> catalog{};
     Plan draft, savedDC{3, 0, 0, 0, 0}, lastBattery{0, 1, 4, 0, 0};
     QWidget *batteryPanel, *dcPanel;
@@ -240,7 +243,6 @@ class Program : public QWidget {
     }
     void layoutUi() {
         setWindowTitle("Q6 Control  /  Programs");
-        setMinimumWidth(825);
         setStyleSheet(R"(
         QWidget {background:#f1f5f4;color:#193638;font:14px "Roboto";}
         #fields {background:white;}
@@ -301,8 +303,17 @@ class Program : public QWidget {
         bar->addSpacing(12);
         bar->addWidget(reset = btn(offline ? "Reset lab" : "Reconnect", "reset"));
         root->addWidget(h);
+        auto body = new QHBoxLayout;
+        body->setSpacing(16);
+        root->addLayout(body, 1);
+        auto column = new QWidget; // a fixed width, or changing texts would push the history around
+        column->setFixedWidth(785);
+        body->addWidget(column);
+        auto main = new QVBoxLayout(column);
+        main->setContentsMargins(0, 0, 0, 0);
+        main->setSpacing(15);
         editor = new QWidget;
-        root->addWidget(editor);
+        main->addWidget(editor);
         auto row = new QHBoxLayout(editor);
         row->setContentsMargins(0, 0, 0, 0);
         row->setSpacing(16);
@@ -413,7 +424,7 @@ class Program : public QWidget {
         actions->addWidget(start = btn("Start…", "primary"));
         right->addLayout(actions);
         auto foot = new QHBoxLayout;
-        root->addLayout(foot);
+        main->addLayout(foot);
         auto bottom = card(foot, 1);
         auto line = new QHBoxLayout;
         line->addWidget(state = text("", "caption"));
@@ -429,9 +440,39 @@ class Program : public QWidget {
         off->setMinimumWidth(130);
         off->setToolTip("Switches the output off or stops the running task");
         bottom->addLayout(now);
-        root->addWidget(note = text(""));
+        main->addWidget(note = text(""));
         note->setWordWrap(true);
         note->setMinimumHeight(36);
+        auto side = card(body, 1);
+        auto choice = new QHBoxLayout;
+        choice->addWidget(text("History", "section"));
+        choice->addStretch();
+        auto channel = new ProgramField, span = new ProgramField;
+        channel->setAccessibleName("Reading");
+        channel->addItems({"Voltage", "Current"});
+        span->setAccessibleName("Time span");
+        for (const auto &s : History::spans)
+            span->addItem(s.name);
+        choice->addWidget(channel);
+        choice->addWidget(span);
+        side->addLayout(choice);
+        side->addWidget(history = new History, 1);
+        side->addWidget(extremes = text("", "caption"));
+        history->changed = [this] {
+            auto r = history->range();
+            extremes->setText(r ? QString("Lowest %1   ·   Highest %2").arg(history->text(r->first), history->text(r->second))
+                                : QString());
+        };
+        if (offline)
+            history->empty = "No measurements in the lab";
+        connect(channel, &QComboBox::currentIndexChanged, this, [this](int i) { history->setChannel(i); });
+        connect(span, &QComboBox::currentIndexChanged, this, [this](int i) {
+            history->setSpan(i);
+            settings->setValue("history/span", i); // in a group of its own, away from the presets
+        });
+        span->setCurrentIndex(qBound(0, settings->value("history/span", 1).toInt(), span->count() - 1));
+        history->setSpan(span->currentIndex());
+        uptime.start();
         connect(battery, &QComboBox::currentIndexChanged, this, [this](int c) { choose(draft.mode, c); });
         auto change = [this] {
             draft.cells = cells->currentData().toInt();
@@ -801,6 +842,9 @@ class Program : public QWidget {
                 else
                     parse(Op::Input, p, reading);
                 refresh();
+                if (!offline)
+                    history->add({uptime.elapsed(), reading.pack, reading.current,
+                                  (view->running && !view->finished()) || view->dcOn ? view->task.mode : -1});
                 if (queued)
                     next();
                 else if (testing)
@@ -954,6 +998,7 @@ class Program : public QWidget {
             settings = std::make_unique<QSettings>(QSettings::IniFormat, QSettings::UserScope, "Q6Control",
                                                    offline ? "LabPresets" : "DevicePresets");
         layoutUi();
+        resize(1290, sizeHint().height());
         populate({0, 1, 0, 0, 0});
         poll.setSingleShot(true);
         timeout.setSingleShot(true);

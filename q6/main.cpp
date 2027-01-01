@@ -673,6 +673,37 @@ class Panel : public QWidget {
     }
 };
 #include "transport_test.h"
+static void historyTest() {
+    auto expect = [](bool ok) { require(ok, "History test failed"); };
+    History h;
+    h.resize(480, 400);
+    expect(!h.range());
+    h.grab(); // nothing to draw yet
+    // Nine hours, twice a second: 12 V with one dip of a single reading three hours before the end
+    const qint64 end = 9 * 3600000LL, dip = end - 3 * 3600000LL;
+    for (qint64 t = 0; t <= end; t += 500)
+        h.add({t, t == dip ? 7000 : 12000 + int(t / 500 % 3), -1500, t > end - 600000 ? 3 : -1});
+    expect(h.size() >= 8 * 7200 && h.size() <= 8 * 7200 + 1201); // older readings are gone
+    const std::pair flat{12., 12.002}, dipped{7., 12.002};
+    for (int i = 0; i < int(std::size(History::spans)); i++) {
+        h.setSpan(i);
+        expect(h.range() == (History::spans[i].seconds >= 3 * 3600 ? dipped : flat));
+        // Even in the widest view the dip must reach the lower part of the plot
+        if (History::spans[i].seconds >= 3 * 3600) {
+            auto image = h.grab().toImage();
+            bool low = false;
+            const double scale = image.width() / 480.;
+            for (int px = int(60 * scale); px < int(440 * scale); px++) {
+                auto c = image.pixelColor(px, int(300 * scale));
+                low |= c.red() < 60 && c.green() > 90;
+            }
+            expect(low);
+        }
+    }
+    h.setChannel(History::Current);
+    expect(h.range() == std::pair{-1.5, -1.5});
+    h.grab();
+}
 static void tests() {
     auto expect = [](bool ok) { require(ok, "Self-test failed"); };
     auto rejects = [&](auto fn) {
@@ -825,6 +856,7 @@ int main(int argc, char **argv) {
     if (self)
         try {
             tests();
+            historyTest();
             q6::testTransport();
         } catch (const std::exception &e) {
             qCritical() << e.what();
