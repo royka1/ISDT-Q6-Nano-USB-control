@@ -7,6 +7,8 @@ the display bus and the settings chip are simulated.
   emulate.py                  run all tests
   emulate.py --stdio          serve USB reports to the PC app's offline lab
   emulate.py --screens DIR    save pictures of the emulated display
+
+Put Q6nano first to use that model's image instead of the Q6nanoB's.
 """
 from struct import pack, unpack, calcsize
 from pathlib import Path
@@ -15,13 +17,12 @@ import time
 from unicorn import *
 from unicorn.arm_const import *
 from build import build, patched, stock
+from targets import TARGETS, Q6NANOB
 
 if not __debug__:
     raise RuntimeError("Tests require Python assertions")
 
 R = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3]
-SCREEN, SHOWN, PANEL, TASK, DC, SETTINGS = 0x1fff94e8, 0x1fff952c, 0x1fffc37c, 0x1fffc994, 0x1fffc970, 0x1fff9114
-BOX, TICKS, KEY, CONTROL = 0x1ffff000, 0x1fffc330, 0x1fffc9b4, 0x1fffca52
 STATUS, SET, CONFIRM, OFF = range(4)
 WAITING, DONE, INVALID, BUSY, BLOCKED, CHANGED, TIMEOUT = range(1, 8)
 UP, DOWN, CENTER = 16, 32, 208
@@ -29,7 +30,16 @@ LIPO4 = dict(mode=0, chem=1, cells=4, mv=4200, ma=1500)
 
 
 class Charger:
-    def __init__(self, image, pixels=False):
+    RETURN = 0x71000  # calls from here return to this address
+    CLOCK = None
+
+    def __new__(cls, image, pixels=False, target=Q6NANOB):
+        return object.__new__(NanoCharger if target is not Q6NANOB else Charger)
+
+    def __init__(self, image, pixels=False, target=Q6NANOB):
+        t = self.t = target
+        self.SCREEN, self.SHOWN, self.PANEL, self.TASK, self.DC, self.SETTINGS, self.BOX, self.TICKS, self.MENU = (
+            t.data[k] for k in "screen displayed panel task dc settings mailbox ticks menu".split())
         self.cells = 0         # cells found on the balance port
         self.smart = 0         # BattGo battery
         self.fail_start = 0
@@ -38,6 +48,12 @@ class Charger:
         self.seq = 0
         self.pixels = {} if pixels else None
         u = self.u = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
+        self.memory(image)
+        self.peripherals()
+        self.boot(image)
+
+    def memory(self, image):
+        u = self.u
         u.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4)
         u.mem_map(0, 0x80000)
         u.mem_write(0, b"\xff" * 0x80000)
@@ -47,8 +63,6 @@ class Charger:
         u.mem_map(0x20000000, 0x27000)
         u.mem_map(0x200f0000, 0x1000)
         u.mem_write(0x1fff8000, b"\xcd" * 0x8000)  # RAM is not zero at power-on
-        self.peripherals()
-        self.boot(image)
 
     def peripherals(self):
         mem, polls = {}, {}
@@ -58,6 +72,7 @@ class Charger:
             if a == 0xe000ed00: return 0x410fc241
             if 0xe000e400 <= a < 0xe000e4f0 or 0xe000ed18 <= a < 0xe000ed24: return v & 0xf0f0f0f0
             if a >= 0xe0000000: return v
+            if a == self.CLOCK: return v & ~12 | (v & 3) << 2  # the selected clock is running
             polls[a] = polls.get(a, 0) + 1  # let "wait until ready" loops finish
             return (((1 << (8 * size)) - 1) if (polls[a] // 3) & 1 else 0) if polls[a] > 12 else v
         def wr(uc, off, size, val, base):
@@ -73,16 +88,17 @@ class Charger:
         assert pc == end, f"stopped at {pc:#x} instead of {end:#x}"
 
     def boot(self, image):
-        trap = []
-        h = self.u.hook_add(UC_HOOK_CODE, lambda uc, a, n, _: (trap.append(a), uc.emu_stop()), None, 0x2589c, 0x2589c)
+        trap, t = [], self.t
+        if t.trap: h = self.u.hook_add(UC_HOOK_CODE, lambda uc, a, n, _: (trap.append(a), uc.emu_stop()), None, t.trap, t.trap)
         sp, reset = unpack("<II", image[:8])
-        self.until(reset & ~1, 0x257ae, sp)          # start of the scheduler
-        self.until(0x1a0c0, 0x1a0ca, 0x1fffade4 + 512)  # init task has made all objects
-        self.u.hook_del(h)
+        self.until(reset & ~1, t.scheduler, sp)      # start of the scheduler
+        self.until(*t.init)                          # init task has made all objects
+        if t.trap: self.u.hook_del(h)
         assert not trap, "firmware error trap"
-        self.boot_box = self.r(BOX - 4, 72)
+        self.boot_box = self.r(self.BOX - 4, 72)
         self.stubs()
-        self.call(0x1d748)                           # USB parser set-up
+        self.u.ctl_flush_tb()                        # code that already ran must see them too
+        self.call(t.usb_init)                          # USB parser set-up
         self.context = None
         for _ in range(4000):
             self.gui()
@@ -90,61 +106,71 @@ class Charger:
         assert self.page() == (11, 0), "home screen not reached"
 
     def stubs(self):
-        u = self.u
+        u, t = self.u, self.t
         def ret(v=0):
             u.reg_write(R[0], v)
             u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
         def hook(a, f): u.hook_add(UC_HOOK_CODE, lambda uc, a, n, _: f(), None, a, a)
         def value(a, f): hook(a, lambda: ret(f()))
         def sleep():
-            self.p(TICKS, (self.g(TICKS, "I") + u.reg_read(R[0])) & 0xffffffff, "I")
+            self.p(self.TICKS, (self.g(self.TICKS, "I") + u.reg_read(R[0])) & 0xffffffff, "I")
             self.stage()
             ret()
-            if u.reg_read(UC_ARM_REG_LR) == 0x267a3:  # end of one display pass
+            if u.reg_read(UC_ARM_REG_LR) == t.gui_sleep | 1:  # end of one display pass
                 self.slept = True
                 u.emu_stop()
-        hook(0x19e78, sleep)
-        value(0x1853c, lambda: 0 if self.cells else 1)
-        value(0x184e2, lambda: self.cells)
-        value(0x184a4, lambda: self.smart)
-        value(0x184aa, lambda: 0)
+        hook(t.sleep, sleep)
+        value(t.no_lead, lambda: 0 if self.cells else 1)
+        value(t.cells, lambda: self.cells)
+        value(t.smart, lambda: self.smart)
+        value(t.smart2, lambda: 0)
         def saved(): self.saves += 1; ret()
-        hook(0x1b6a0, saved)
+        hook(t.saved, saved)
+        self.bus(hook, ret)
+
+    def bus(self, hook, ret):
+        """USB and display of the Q6nanoB."""
+        u = self.u
         self.rx = self.tx = None
         def recv(): u.mem_write(u.reg_read(R[0]), self.rx); ret(1)
         def send(): self.tx = self.r(u.reg_read(R[0]), 64); ret(1)
         hook(0x1d41c, recv)
         hook(0x1d446, send)
         # Display bus: window, repeated pixel, single pixel, command and wait
-        win = [0, 0, 0, 0, 0]
-        def window(): win[:] = [u.reg_read(r) for r in R] + [0]; ret()
-        def paint(n):
-            if self.pixels is not None:
-                c, w = u.reg_read(R[0]) & 0xffff, win[2] - win[0] + 1
-                for i in range(win[4], win[4] + n): self.pixels[win[0] + i % w, win[1] + i // w] = c
-            win[4] += n
-            ret()
+        window, paint = self.painter(ret)
         for a, f in ((0x1f524, window), (0x1f4b2, lambda: paint(u.reg_read(R[1]))), (0x1f3b4, lambda: paint(1)),
                      (0x1f3c6, ret), (0x1f4a4, ret), (0x1f4fe, ret)): hook(a, f)
 
+    def painter(self, ret):
+        u, win = self.u, [0, 0, 0, 0, 0]
+        def window(): win[:] = [u.reg_read(r) for r in R] + [0]; ret()
+        def paint(n, color=None):
+            if self.pixels is not None:
+                c, w = (u.reg_read(R[0]) if color is None else color) & 0xffff, win[2] - win[0] + 1
+                for i in range(win[4], win[4] + n): self.pixels[win[0] + i % w, win[1] + i // w] = c
+            win[4] += n
+            ret()
+        return window, paint
+
     def stage(self):
         """Answer the control byte as the power task does."""
-        c = self.g(CONTROL)
+        t = self.t
+        c = self.g(t.control)
         if c == 1:
             if self.fail_start:
-                self.p(0x1fffa6f4, self.fail_start, "I")
-                self.p(CONTROL, 5)
+                self.p(t.failure, self.fail_start, "I")
+                self.p(t.control, 5)
                 return
-            dc = self.g(TASK + 8) == 3
-            ctl = 0x1fffa6f4 + (1432 if dc else 652)
-            self.p(0x1fff94f8, ctl, "I")
+            dc = self.g(self.TASK + 8) == 3
+            ctl = t.power_dc if dc else t.power_battery
+            self.p(t.power, ctl, "I")
             self.p(ctl + 29, 14 if dc else 3)
             self.power.append(("on",) + self.live())
-            self.p(CONTROL, 4)
+            self.p(t.control, 4)
         elif c == 3:
-            self.p(self.g(0x1fff94f8, "I") + 29, 0)
+            self.p(self.g(t.power, "I") + 29, 0)
             self.power.append(("off",))
-            self.p(CONTROL, 4)
+            self.p(t.control, 4)
 
     # memory and calls
     def r(self, a, n): return bytes(self.u.mem_read(a, n))
@@ -152,22 +178,23 @@ class Charger:
     def p(self, a, v, f="B"): self.u.mem_write(a, pack("<" + f, v))
     def call(self, pc, *args):
         for r, v in zip(R, args): self.u.reg_write(r, v)
-        self.u.reg_write(UC_ARM_REG_LR, 0x71001)
-        self.until(pc, 0x71000, 0x20010000)
+        self.u.reg_write(UC_ARM_REG_LR, self.RETURN | 1)
+        self.until(pc, self.RETURN, 0x20010000)
         return self.u.reg_read(R[0])
-    def page(self): return self.g(SCREEN), self.g(SCREEN + 1)
-    def live(self): return self.g(TASK + 8), self.g(TASK + 4, "I"), self.g(TASK, "I")
-    def state(self): return self.g(PANEL + 123)
+    def fn(self, name, *args): return self.call(self.t.code[name], *args)
+    def page(self): return self.g(self.SCREEN), self.g(self.SCREEN + 1)
+    def live(self): return self.g(self.TASK + 8), self.g(self.TASK + 4, "I"), self.g(self.TASK, "I")
+    def state(self): return self.g(self.PANEL + 123)
 
     def gui(self, passes=1, key=0):
         """One pass of the display task ends in its 2 ms sleep."""
         u = self.u
-        if key: self.p(KEY, key)
+        if key: self.p(self.t.key, key)
         for _ in range(passes):
-            self.slept, pc = False, 0x267a2
-            if self.context is None: u.reg_write(UC_ARM_REG_SP, 0x20020000); pc = 0x2674a
+            self.slept, pc = False, self.t.gui_sleep
+            if self.context is None: u.reg_write(UC_ARM_REG_SP, 0x20020000); pc = self.t.gui
             else: u.context_restore(self.context)
-            u.emu_start(pc | 1, 0x71000, count=60_000_000)
+            u.emu_start(pc | 1, self.RETURN, count=60_000_000)
             assert self.slept, f"display task stuck at {u.reg_read(UC_ARM_REG_PC):#x}"
             self.context = u.context_save()
 
@@ -180,7 +207,7 @@ class Charger:
         return (bytes([2 if reply else 1, len(body) + (2 if reply else 0)]) + body).ljust(64, b"\0")
     def report(self, raw):
         self.rx, self.tx = raw, None
-        self.call(0x1da9a)
+        self.call(self.t.usb_task)
         return self.tx
     def exchange(self, data):
         t = self.report(self.packet(data))
@@ -206,7 +233,7 @@ class Charger:
         return dict(self.ask(STATUS), result=s["result"])
     def dc(self, mv, ma, on=0): return self.send(SET, mode=3, mv=mv, ma=ma, on=on)
     def show(self, sub, row=0):  # reach a menu the way the stock screens do
-        self.call(0x265c4); self.call(0x2eeaa, sub, row); self.gui(5)
+        self.fn("close_windows"); self.fn("open_menu", sub, row); self.gui(5)
     def picture(self, path):
         x0, y0 = min(x for x, _ in self.pixels), min(y for _, y in self.pixels)
         w, h = max(x for x, _ in self.pixels) - x0 + 1, max(y for _, y in self.pixels) - y0 + 1
@@ -218,10 +245,54 @@ class Charger:
         Path(path).write_bytes(b"P6 %d %d 255\n" % (w, h) + rgb)
 
 
+class NanoCharger(Charger):
+    """The first Q6 Nano: GD32F103, STM32F103-compatible, with USB buffers and an SPI display."""
+    RETURN = 0x08040000
+    CLOCK = 0x40021004
+    LCD = dict(window=0x08020262, fill=0x080201ca, pixel=0x080204d8, data=0x0802019c, idle=(0x08020184, 0x08020196, 0x08020246))
+
+    def memory(self, image):
+        u = self.u
+        u.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M3)
+        u.mem_map(0x08000000, 0x41000)
+        u.mem_write(0x08000000, b"\xff" * 0x41000)
+        u.mem_write(0x08004000, image)
+        u.mem_map(0x1ffff000, 0x1000)               # chip data: flash size and serial number
+        u.mem_map(0x20000000, 0xc000)
+        u.mem_write(0x20000000, b"\xcd" * 0xc000)   # RAM is not zero at power-on
+        u.mem_map(0x2000e000, 0x19000)              # stacks of the emulator, not in the real chip
+
+    def bus(self, hook, ret):
+        u = self.u
+        self.rx = self.tx = None
+        def send():
+            assert u.reg_read(R[0]) == 0x81 and u.reg_read(R[2]) == 64
+            self.tx = self.r(u.reg_read(R[1]), 64)
+            ret()
+        hook(0x08026914, send)
+        window, paint = self.painter(ret)
+        def data():
+            assert u.reg_read(R[1]) == 2
+            paint(1, int.from_bytes(self.r(u.reg_read(R[0]), 2), "big"))
+        for a, f in ((self.LCD["window"], window), (self.LCD["fill"], lambda: paint(u.reg_read(R[1]))),
+                     (self.LCD["pixel"], lambda: paint(1, u.reg_read(R[1]))), (self.LCD["data"], data)): hook(a, f)
+        for a in self.LCD["idle"]: hook(a, ret)
+
+    def report(self, raw):
+        self.tx = None
+        self.p(0x20009440, 5, "I")          # USB is configured
+        self.p(0x20001454 + 64, 1)          # the last reply has been fetched
+        self.u.mem_write(0x20009064, raw)   # the USB interrupt puts a report here
+        self.p(0x2000905c, 1, "I")
+        self.call(self.t.usb_task)
+        return self.tx
+
+
 if __name__ == "__main__":
-    image = patched()
+    target = TARGETS[sys.argv.pop(1)] if sys.argv[1:2] and sys.argv[1] in TARGETS else Q6NANOB
+    image = patched(target)
     if sys.argv[1:] == ["--stdio"]:
-        q, last = Charger(image), time.monotonic()
+        q, last = Charger(image, target=target), time.monotonic()
         while raw := sys.stdin.buffer.read(64):
             if len(raw) != 64: raise ValueError("short HID report")
             reply = q.report(raw)
@@ -233,12 +304,12 @@ if __name__ == "__main__":
             last = now
     elif sys.argv[1:2] == ["--screens"]:
         out = Path(sys.argv[2])
-        q = Charger(image, pixels=True)
+        q = Charger(image, pixels=True, target=target)
         for name, step in (("home", lambda: q.gui(300)), ("dc-off", lambda: q.dc(12000, 1000)),
                            ("dc-on", lambda: q.dc(12000, 1000, 1)), ("dc-live", lambda: (q.dc(5100, 2000, 1), q.gui(1500))),
                            ("battery", lambda: (q.send(OFF), q.send(SET, **LIPO4)))):
             step(); q.gui(300); q.picture(out / (name + ".ppm"))
     else:
-        assert build() == image, "run build.py first"
+        assert build(target) == image, "run build.py first"
         import test_remote
-        sys.exit(test_remote.main())
+        sys.exit(test_remote.main(target))

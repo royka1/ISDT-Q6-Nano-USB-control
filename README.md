@@ -13,6 +13,8 @@ It consists of a small patch for the charger's firmware, a desktop app and a fir
 
 Only model `Q6nanoB` (sold as Q6 Nano) with firmware 1.2.0.11. The uploader refuses other models and the app refuses other versions. So far it has been used on one charger, with hardware 1.0.0.2 and bootloader 1.0.0.1.
 
+The first Q6 Nano, model `Q6nano` with firmware 1.1.0.12, has a different processor. The dashboard works with its stock firmware. A port of the patch passes the same tests in the emulator and runs on one charger. There it has only switched the DC output **without a load**. Loads and batteries are untested. See [Q6nano](q6/extension/README.md#q6nano). `./flash-firmware.py info` shows which model you have.
+
 ## Install
 
 On Windows follow [WINDOWS.md](WINDOWS.md) instead.

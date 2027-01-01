@@ -15,8 +15,8 @@ def go(q, page, sub=0):
         q.show(sub, 6 if sub == 0 else 20)
         q.gui(1, CENTER)
     else:
-        q.call(0x265c4)
-        q.call(0x26618, page, sub)
+        q.fn("close_windows")
+        q.call(q.t.goto, page, sub)
     q.gui(5)
     assert q.page() == (page, sub), (page, sub, q.page())
 
@@ -30,15 +30,23 @@ def boot_and_messages(new):
     q = new()
     assert q.boot_box == b"\xcd" * 4 + bytes(64) + b"\xcd" * 4  # only our 64 bytes are touched
     check(q.ask(STATUS), result=0, page=11, running=0, wanted=0, leave=1, moving=0)
-    original = Charger(stock())
+    original = new.stock()
     for m in (b"\xde\x00", b"\xe0", b"\xde\x01", b"\xb6Q6\x01\x00\x00", b"\xb6Q6\x02", b"\xb6Q6\x02" + bytes(11),
-              b"\xb6Q6\x02\x04" + bytes(9), b"\xb6Q6\x02\x47" + bytes(9), b"\x00"):
+              b"\xb6Q6\x02\x05" + bytes(9), *([] if "meter" in q.t.data else [b"\xb6Q6\x02\x04" + bytes(9)]), b"\xb6Q6\x02\x47" + bytes(9), b"\x00"):
         assert q.exchange(m) == original.exchange(m), m.hex()  # everything else answers as before
     for chem in range(7):
         t = q.exchange(b"\xb6Q6\x02" + bytes([0x40 + chem]) + bytes(9))
         assert len(t) == 23 and t[:5] == b"\xb7Q6\x02" + bytes([0x40 + chem])
         assert unpack("<8H", t[7:]) == tuple(v for m in range(3) for v in (
-            q.call(0x197b4, 0, chem, m) & 0xffff, q.call(0x1f91e, 0, m))) + (24000, 5000)
+            q.fn("get_target", 0, chem, m) & 0xffff, q.fn("get_current", 0, m))) + (24000, 5000)
+    if "meter" in q.t.data:  # the same values as the stock query E4, plus the temperature
+        for i, v in ((0, 19000), (4, 15700), (12, 2150)): q.p(q.t.data["meter"] + i, v, "i")
+        q.p(q.t.data["meter"] + 92, 41, "b")
+        assert q.exchange(b"\xb6Q6\x02\x04" + bytes(9)) == b"\xb7Q6\x02\x04" + pack("<HHib", 19000, 15700, 2150, 41)
+        assert unpack("<HiH", q.exchange(b"\xe4")[2:10]) == (19000, 2150, 15700)
+        q.p(q.t.data["meter"] + 12, -2150, "i")
+        q.p(q.t.data["meter"] + 92, -7, "b")
+        assert unpack("<ib", q.exchange(b"\xb6Q6\x02\x04" + bytes(9))[9:]) == (-2150, -7)
     q.gui(20)
     assert q.page() == (11, 0) and not q.power
 
@@ -47,7 +55,7 @@ def dc_values(new):
     q = new()
     for mv, ma in ((2000, 200), (12000, 1000), (5100, 5000), (30000, 200), (3300, 1500)):
         check(q.dc(mv, ma), result=DONE, page=12, sub=5, on=0, running=0, dcmv=mv, dcma=ma)
-        assert not q.power and q.g(SETTINGS + 30, "H") == mv and q.g(SETTINGS + 32, "H") == ma
+        assert not q.power and q.g(q.SETTINGS + 30, "H") == mv and q.g(q.SETTINGS + 32, "H") == ma
     for mv, ma in ((1900, 1000), (30100, 1000), (12050, 1000), (12000, 100), (12000, 5100), (12000, 1050), (0, 0), (65535, 65535)):
         check(q.dc(mv, ma, 1), result=INVALID, on=0, running=0, dcmv=3300, dcma=1500)
     check(q.send(SET, mode=3, mv=5000, ma=1000, on=2), result=INVALID)
@@ -71,8 +79,8 @@ def dc_from_every_page(new):
         check(q.send(SET, **LIPO4), result=DONE, page=12, sub=0, running=0, **LIPO4)
     for page in ((3, 1), (3, 3), (17, 0), (19, 1), (12, 4), (7, 1), (25, 1), (26, 1), (1, 0)):
         q = new()
-        q.p(SCREEN, page[0]), q.p(SCREEN + 1, page[1])  # these pages need more than a screen number
-        before = q.r(SETTINGS, 72), q.r(TASK, 12)
+        q.p(q.SCREEN, page[0]), q.p(q.SCREEN + 1, page[1])  # these pages need more than a screen number
+        before = q.r(q.SETTINGS, 72), q.r(q.TASK, 12)
         s = q.ask(SET, 1, mode=3, mv=12000, ma=1000, on=1)
         assert s["leave"] == 0 and s["result"] == WAITING
         q.u.reg_write(UC_ARM_REG_SP, 0x20010000)
@@ -82,18 +90,18 @@ def dc_from_every_page(new):
         s = q.ask(SET, 2, **LIPO4, on=1)
         q.call(entry(q), 0x20011000)
         check(q.ask(STATUS), result=BLOCKED, page=page[0], wanted=0)
-        assert before == (q.r(SETTINGS, 72), q.r(TASK, 12)) and not q.power
+        assert before == (q.r(q.SETTINGS, 72), q.r(q.TASK, 12)) and not q.power
         q.ask(OFF, 3)
         q.call(entry(q), 0x20011000)
         check(q.ask(STATUS), result=DONE, wanted=6)  # OFF works on every page
 
 
 def entry(q):
-    """Target of the patched call at 0x267b2."""
-    hi, lo = unpack("<2H", q.r(0x267b2, 4))
+    """Target of the patched call that reads a key."""
+    hi, lo = unpack("<2H", q.r(q.t.sites["keyboard"][0], 4))
     s, j1, j2 = hi >> 10 & 1, lo >> 13 & 1, lo >> 11 & 1
     off = s << 24 | (1 ^ j1 ^ s) << 23 | (1 ^ j2 ^ s) << 22 | (hi & 0x3ff) << 12 | (lo & 0x7ff) << 1
-    return 0x267b6 + off - (s << 25)
+    return q.t.sites["keyboard"][0] + 4 + off - (s << 25)
 
 
 def dc_live(new):
@@ -102,11 +110,11 @@ def dc_live(new):
         q.dc(*start, 1)
         assert q.power == [("on", 3) + start]
         q.send(SET, mode=3, mv=goal[0], ma=goal[1], on=1)
-        last, when = q.live()[1:], q.g(TICKS, "I") - 1000
+        last, when = q.live()[1:], q.g(q.TICKS, "I") - 1000
         for _ in range(4000):
             now = q.live()[1:]
             if now != last:
-                t = q.g(TICKS, "I")
+                t = q.g(q.TICKS, "I")
                 assert t - when >= 20 or when < 0, "too fast"
                 last, when = now, t
                 assert min(start[0], goal[0]) <= now[0] <= max(start[0], goal[0]) and min(start[1], goal[1]) <= now[1] <= max(start[1], goal[1])
@@ -149,7 +157,7 @@ def battery_values(new):
                 check(q.send(SET, **p), result=DONE, page=12, sub=0, running=0, wanted=0, **p)
                 q.gui(200)  # nothing changes afterwards
                 check(q.ask(STATUS), **p)
-                assert q.call(0x197b4, 0, chem, mode) == mv and q.call(0x1f91e, 0, mode) == ma
+                assert q.fn("get_target", 0, chem, mode) == mv and q.fn("get_current", 0, mode) == ma
             for bad in (dict(mv=lo - 10), dict(mv=hi + 10), dict(mv=lo + 5), dict(ma=0), dict(ma=150),
                         dict(ma=1100 if mode == 1 else 8100), dict(cells=0), dict(cells=7), dict(on=2)):
                 check(q.send(SET, **{**p, **bad}), result=INVALID, **p)
@@ -160,7 +168,7 @@ def battery_values(new):
     q.ask(OFF, 169)
     q.gui(5)
     check(q.send(SET, mode=2, chem=0, cells=2, mv=4010, ma=1000), seq=170, result=DONE, mv=4010)
-    recent = lambda: [q.g(SETTINGS + 56 + 2 * i, "H") for i in range(3)]
+    recent = lambda: [q.g(q.SETTINGS + 56 + 2 * i, "H") for i in range(3)]
     for ma in (1000, 2000, 3000): q.send(SET, **{**LIPO4, "ma": ma})
     assert recent() == [30, 20, 10]
     for ma, want in ((2000, [20, 30, 10]), (1000, [10, 20, 30]), (1000, [10, 20, 30]), (4000, [40, 10, 20])):
@@ -210,7 +218,7 @@ def battery_start(new):
     # A BattGo battery reports its own cells
     q.cells, q.smart = 0, 1
     q.gui(100)
-    q.p(0x1fffb984 + 106, 5)
+    q.p(q.t.battgo + 106, 5)
     q.gui(5)
     check(q.send(SET, **LIPO4, on=1), result=CHANGED, found=5, smart=1, wanted=0)
     assert not q.power
@@ -230,7 +238,7 @@ def off_everywhere(new):
     q.ask(SET, 200, mode=3, mv=12000, ma=1000, on=1)
     s = q.ask(OFF, 201)
     assert s["seq"] == 201 and s["result"] == WAITING
-    q.p(TICKS, q.g(TICKS, "I") + 60000, "I")
+    q.p(q.TICKS, q.g(q.TICKS, "I") + 60000, "I")
     q.gui(300)
     check(q.ask(STATUS), result=DONE, on=0, running=0)
     assert not [e for e in q.power if e[0] == "on"]
@@ -252,11 +260,11 @@ def order_and_timeouts(new):
     assert len(q.power) == n
     # The display was busy for more than two seconds: forget the request
     q.ask(SET, 99, **a)
-    q.p(TICKS, q.g(TICKS, "I") + 2100, "I")
+    q.p(q.TICKS, q.g(q.TICKS, "I") + 2100, "I")
     q.gui(50)
     check(q.ask(STATUS), seq=99, result=TIMEOUT, on=0, running=0)
     assert len(q.power) == n
-    q.p(TICKS, 0xffffff00, "I")  # the clock wraps after 49 days
+    q.p(q.TICKS, 0xffffff00, "I")  # the clock wraps after 49 days
     check(q.dc(9000, 500, 1), result=DONE, on=1)
     q.dc(9500, 500, 1)
     q.gui(200)
@@ -277,7 +285,7 @@ def start_failure(new):
 def display_follows(new):
     """Values changed on an open page look the same as on a freshly opened one."""
     def rows(steps):
-        q = Charger(patched(), pixels=True)
+        q = new(pixels=True)
         for step in steps: q.dc(*step)
         q.gui(900)
         return {at: c for at, c in q.pixels.items() if at[1] >= 107}
@@ -290,16 +298,17 @@ def display_follows(new):
 def keys_unchanged(new, seeds=(0,)):
     """The same random key presses give the same screens and settings as stock."""
     for seed in seeds:
-        a, b, rnd = new(), Charger(stock()), random.Random(seed)
+        a, b, rnd = new(), new.stock(), random.Random(seed)
         for n in range(150):
             key, wait = rnd.choice((UP, DOWN, CENTER, CENTER, DOWN, 17, 33)), rnd.choice((1, 3, 30, 150))
             for q in (a, b):
                 q.gui(1, key)
                 q.gui(wait)
                 if n % 10 == 0: q.ask(STATUS) if q is a else None
-            for area, size in ((SCREEN, 8), (SHOWN, 8), (TASK, 12), (DC, 20), (SETTINGS, 72), (0x1fffbf64, 128), (PANEL, 140)):
+            for area, size in ((a.SCREEN, 8), (a.SHOWN, 8), (a.TASK, 12), (a.DC, 20), (a.SETTINGS, 72), (a.MENU, 128), (a.PANEL, 140)):
                 assert a.r(area, size) == b.r(area, size), (seed, n, hex(area))
             assert a.power == b.power
+        assert b.r(b.BOX, 64) == b"\xcd" * 64  # the stock firmware never touches the mailbox
 
 
 def stack_use(new):
@@ -314,7 +323,7 @@ def stack_use(new):
     def keys(q):
         rnd = random.Random(1)
         for _ in range(300): q.gui(1, rnd.choice((UP, DOWN, CENTER))), q.gui(10)
-    ours, theirs = deepest(new(), pc), deepest(Charger(stock()), keys)
+    ours, theirs = deepest(new(), pc), deepest(new.stock(), keys)
     assert ours <= 1600, ours
     q = new()
     q.u.mem_write(0x2000f000, b"\xa5" * 0x1000)
@@ -334,16 +343,24 @@ TESTS = (keys_unchanged, keys_unchanged_2, keys_unchanged_3, keys_unchanged_4, d
          off_everywhere, order_and_timeouts, start_failure, stack_use)
 
 
-def run(test):
+class Maker:
+    """Boots the patched image, or the stock one to compare with."""
+    def __init__(self, target): self.target, self.image = target, patched(target)
+    def __call__(self, pixels=False): return Charger(self.image, pixels, self.target)
+    def stock(self): return Charger(stock(self.target), target=self.target)
+
+
+def run(job):
+    test, name = job
     try:
-        note = test(lambda: Charger(patched()))
+        note = test(Maker(TARGETS[name]))
         return f"ok {test.__name__.replace('_', ' ')}" + (f": {note}" if note else "")
     except Exception:
         return f"FAILED {test.__name__}\n{traceback.format_exc()}"
 
 
-def main():
+def main(target=Q6NANOB):
     with ProcessPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
-        results = list(pool.map(run, TESTS))
+        results = list(pool.map(run, [(test, target.name) for test in TESTS]))
     print(*results, sep="\n")
     return any(r.startswith("FAILED") for r in results)

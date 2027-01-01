@@ -97,7 +97,9 @@ class Package:
                 f'Checksum {self.checksum:#010x} OK')
 
 
-def pack(image, base=0x4000, key=STOCK_KEY):
+def pack(image, base=None, key=STOCK_KEY):
+    if base is None:  # the Q6nano runs from 0x08000000, the Q6nanoB from 0
+        base = 0x08004000 if len(image) > 8 and struct.unpack_from('<I', image, 4)[0] >> 24 == 8 else 0x4000
     image += b'\xff' * (-len(image) % BLOCK)
     checksum = sum(words(image)) & M32
     head = HEADER.pack(key, checksum, base, 0, len(image), 0, 115200, 115200)

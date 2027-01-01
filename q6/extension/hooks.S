@@ -1,6 +1,5 @@
 .syntax unified
 .thumb
-.cpu cortex-m4
 
 .section .create,"ax"
 bl reserve
@@ -14,10 +13,10 @@ bl read_key
 reserve:
     /* Clear the mailbox, then create the GUI task with its original arguments
        and full 512-word stack. The mailbox is in SRAM the stock image never
-       uses: its data and main stack end at 0x1fffcc68 (initial SP), and an
-       emulated boot writes nothing above that.
+       uses, see targets.py. Q6nanoB: data and main stack end at 0x1fffcc68
+       (initial SP), and an emulated boot writes nothing above that.
        Word writes come first, so no uninitialised RAM is ever read. */
-    ldr ip,=0x1ffff000
+    ldr ip,=AT_mailbox
     push {r0,r1}
     movs r0,#0
     movs r1,#16
@@ -35,6 +34,6 @@ unknown:
     bne.w respond
     strb r7,[r4,#10]
     b.w no_reply
-.thumb_set original_create,0x1c088
-.thumb_set respond,0x1d95a
-.thumb_set no_reply,0x1d98e
+.thumb_set original_create,FN_original_create
+.thumb_set respond,FN_respond
+.thumb_set no_reply,FN_no_reply

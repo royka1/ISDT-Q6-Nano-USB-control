@@ -29,6 +29,7 @@ The app and the uploader talk to the charger through Windows' own HID driver. No
 ```powershell
 .\dist\Q6-Control.exe              # dashboard, also works with the stock firmware
 .\dist\Q6-Control.exe --lab        # emulated charger, no USB
+.\dist\Q6-Control.exe --lab Q6nano # the same for the first Q6 Nano
 python .\flash-firmware.py info    # read-only
 ```
 

@@ -30,6 +30,9 @@ class Plot : public QWidget {
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     }
     void paintEvent(QPaintEvent *) override {
+        auto samples = this->samples;
+        if (channel) // readings without a current must not show up as zero
+            samples.removeIf([](const Sample &s) { return !s.data.hasCurrent; });
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         QRectF area(56, 15, width() - 72, height() - 45);
@@ -70,6 +73,8 @@ class Plot : public QWidget {
             return;
         }
         QPainterPath path;
+        // The Q6nano gives its current only every few seconds. Do not take that for a gap.
+        const int gap = channel && samples.last().data.older ? 7500 : 3500;
         for (int i = qMax(0, int(samples.size()) - 260); i < samples.size(); i++) {
             const auto &s = samples[i];
             qint64 age = end - s.at.toMSecsSinceEpoch();
@@ -77,7 +82,7 @@ class Plot : public QWidget {
                 continue;
             QPointF pt(area.right() - age / 120000. * area.width(),
                        area.bottom() - (val(s.data) - lo) / (hi - lo) * area.height());
-            if (!path.elementCount() || samples[i - 1].at.msecsTo(s.at) > 3500)
+            if (!path.elementCount() || samples[i - 1].at.msecsTo(s.at) > gap)
                 path.moveTo(pt);
             else
                 path.lineTo(pt);
@@ -161,6 +166,8 @@ class Panel : public QWidget {
     bool demo = false, cli = false, linked = false, ready = false, busy = false, paused = false,
          confirming = false;
     int tick = 0;
+    static constexpr int cellEvery = 5; // seconds, Q6nano only
+    int cellWait = 0;                   // polls until that model's next cell reading
     quint64 generation = 0;
     Op waiting = Op::Link;
     enum class Mode { Monitor, Snapshot, Rename, Restart } mode = Mode::Monitor;
@@ -309,7 +316,7 @@ class Panel : public QWidget {
         top->addWidget(label("Cell snapshot", "section"));
         top->addStretch();
         top->addWidget(snapshot = button("Read cells", "action"));
-        snapshot->setToolTip("Read the six balance channels. The charger may beep.");
+        snapshot->setToolTip("Read the six balance channels now.");
         b->addLayout(top);
         for (int i = 0; i < 6; i++) {
             auto line = new QHBoxLayout;
@@ -327,7 +334,7 @@ class Panel : public QWidget {
             b->addLayout(line, 1);
         }
         b->addWidget(spread = label("Cell spread  —", "small"));
-        b->addWidget(snapshotAt = label("Manual reading • charger may beep", "muted"));
+        b->addWidget(snapshotAt = label("", "muted"));
         auto settings = new QHBoxLayout;
         body->addLayout(settings);
         auto controls = card(settings);
@@ -378,13 +385,14 @@ class Panel : public QWidget {
                                                                        : !ready ? "Connecting…"
                                                                        : paused ? "Paused"
                                                                                 : "●   Connected"));
-        port->setText("ISDT Q6 Nano B    /    " + (ready ? "v1.2.0.11    /    " + dev : "USB HID"));
+        port->setText(QString("ISDT Q6 Nano%1    /    ").arg(ready && reading.older ? "" : " B") +
+                      (ready ? QString("v%1    /    ").arg(reading.version()) + dev : "USB HID"));
         pause->setText(paused ? "Resume" : "Pause");
         pause->setEnabled(can);
         snapshot->setEnabled(can);
         save->setEnabled(!plot->samples.empty() && !confirming);
-        rename->setEnabled(can && !demo);
-        restart->setEnabled(can && !demo);
+        rename->setEnabled(can && !demo && !reading.older);
+        restart->setEnabled(can && !demo && !reading.older);
         sampleCount->setText(QString("%1 samples   ·   2 min view").arg(plot->samples.size()));
     }
     void clearValues() {
@@ -394,16 +402,18 @@ class Panel : public QWidget {
             cells[i]->setText("—");
             bars[i]->setValue(0);
         }
-        snapshotAt->setText("Manual reading • charger may beep");
+        snapshotAt->setText("No cell reading yet");
         spread->setText("Cell spread  —");
     }
     void record(bool snap, QDateTime now) {
         values[0]->setText(volts(reading.pack) + " V");
-        values[1]->setText(volts(reading.current) + " A");
-        values[2]->setText(QString::number(std::abs(reading.pack * double(reading.current)) / 1e6, 'f', 2) +
-                           " W");
+        if (reading.hasCurrent) { // otherwise the last current stays until the next one arrives
+            values[1]->setText(volts(reading.current) + " A");
+            values[2]->setText(
+                QString::number(std::abs(reading.pack * double(reading.current)) / 1e6, 'f', 2) + " W");
+        }
         values[3]->setText(volts(reading.input) + " V");
-        values[4]->setText(clockText(reading.elapsed));
+        values[4]->setText(reading.older ? "—" : clockText(reading.elapsed));
         if (snap) {
             int mn = 65536, mx = 0, count = 0;
             for (int i = 0; i < 6; i++) {
@@ -437,8 +447,9 @@ class Panel : public QWidget {
         for (const auto &s : plot->samples) {
             const auto &r = s.data;
             out << s.at.toUTC().toString(Qt::ISODateWithMs) << ',' << (demo ? "demo" : "usb") << ',' << r.pack
-                << ',' << r.current << ','
-                << QString::number(std::abs(r.pack * double(r.current)) / 1e6, 'f', 4) << ',' << r.elapsed << ',' << r.input;
+                << ',' << (r.hasCurrent ? QString::number(r.current) : QString()) << ','
+                << (r.hasCurrent ? QString::number(std::abs(r.pack * double(r.current)) / 1e6, 'f', 4) : QString())
+                << ',' << (r.older ? QString() : QString::number(r.elapsed)) << ',' << r.input;
             if (s.snapshot)
                 for (auto v : r.cells)
                     out << ',' << v;
@@ -483,12 +494,23 @@ class Panel : public QWidget {
     void begin(Mode m) {
         if (!linked || !ready || busy || confirming)
             return;
+        if (reading.older && m != Mode::Monitor && m != Mode::Snapshot)
+            return; // read-only on this model
+        if (reading.older && (m == Mode::Snapshot || --cellWait <= 0)) {
+            m = Mode::Snapshot; // this reply holds the voltages as well
+            cellWait = cellEvery;
+        }
         busy = true;
         mode = m;
+        const bool older = reading.older;
         reading = {};
+        reading.older = older;
         ++tick;
         updateUi();
-        send(Op::Task);
+        if (older)
+            send(m == Mode::Monitor ? Op::Input : Op::Cells);
+        else
+            send(Op::Task);
     }
     void receive(const Bytes &packet) {
         try {
@@ -501,7 +523,12 @@ class Panel : public QWidget {
             case Op::Model:
                 ready = true;
                 busy = false;
+                cellWait = 2; // voltages first, then the cells
                 note->setText(demo ? "Simulated data only. USB is disabled."
+                              : reading.older
+                                  ? QString("Q6nano: current and cells refresh every %1 seconds. Control needs the "
+                                            "modified firmware for this model.")
+                                        .arg(cellEvery)
                                    : "Set charging tasks on the charger. Pause stops polling only. Verify "
                                      "readings on the charger.");
                 if (!cli)
@@ -537,8 +564,10 @@ class Panel : public QWidget {
             busy = false;
             updateUi();
             if (cli) {
-                std::cout << "Q6nanoB 1.2.0.11   " << reading.pack << " mV   " << reading.current << " mA   "
-                          << reading.elapsed << " s   input " << reading.input << " mV\n";
+                std::cout << reading.model() << " " << reading.version() << "   " << reading.pack << " mV   ";
+                if (!reading.older)
+                    std::cout << reading.current << " mA   " << reading.elapsed << " s   ";
+                std::cout << "input " << reading.input << " mV\n";
                 usb.close();
                 QCoreApplication::exit(0);
             }
@@ -547,7 +576,7 @@ class Panel : public QWidget {
         }
     }
     void action(Mode m) {
-        if (demo || !ready || busy || confirming)
+        if (demo || !ready || busy || confirming || reading.older)
             return;
         confirming = true;
         updateUi();
@@ -572,7 +601,7 @@ class Panel : public QWidget {
             return QMessageBox::warning(this, "Confirm device action",
                                         prompt + "\n\nStop any task on the charger and disconnect the "
                                                  "battery, balance cable and load first. Confirm only when "
-                                                 "the output is idle. The charger may beep during the check.",
+                                                 "the output is idle.",
                                         QMessageBox::Ok | QMessageBox::Cancel,
                                         QMessageBox::Cancel) == QMessageBox::Ok;
         };
@@ -702,6 +731,25 @@ static void tests() {
     expect(!idle.isolated());
     parse(Op::Restart, hex("fd"), r);
     parse(Op::Rename, hex("c100"), r);
+    // The first Q6 Nano. Handshake, identity and idle readings as read from a charger
+    Reading first;
+    auto id = hex("e151366e616e6f000001000001010100000101000c51366e616e6f00000000");
+    rejects([&] { parse(Op::Model, id, first); });
+    parse(Op::Link, hex("0190ee01"), first);
+    parse(Op::Model, id, first);
+    rejects([&] { parse(Op::Model, demoReply(Op::Model, 0), first); });
+    parse(Op::Input, hex("070000000000911200000000"), first);
+    expect(first.older && !first.hasCurrent && first.input == 4753 && first.pack == 0);
+    parse(Op::Cells, hex("e50690120000000000000000000000000000000000000000" "0000"), first);
+    expect(first.hasCurrent && first.input == 4752 && first.isolated());
+    parse(Op::Cells, hex("e506204e660800004c3d66080000640f690f5a0f620f00000000"), first);
+    expect(first.input == 20000 && first.current == 2150 && first.pack == 15692 && first.cells[3] == 3938);
+    expect(!first.temperature);
+    parseMeter(hex("b751360204384a543d9af7ffff20"), first);
+    expect(first.input == 19000 && first.pack == 15700 && first.current == -2150 && first.temperature == 32);
+    parseMeter(hex("b751360204384a543d9af7fffff9"), first);
+    expect(first.temperature == -7);
+    rejects([&] { parseMeter(hex("b751360203384a543d9af7ffff20"), first); });
     // Direct control requests and replies
     expect(command(Act::Status) == hex("b651360200000000000000000000"));
     expect(command(Act::Set, 170, {3, 0, 0, 12000, 1000}, true) == hex("b651360201aa03000001e803e02e"));
@@ -745,14 +793,14 @@ int main(int argc, char **argv) {
     bool self = args.contains("--self-test"), check = args.contains("--check"),
          preview = args.contains("--preview");
     bool lab = args.contains("--lab") || args.contains("--lab-test"), program = args.contains("--program"),
-         labTest = args.contains("--lab-test");
+         labTest = args.contains("--lab-test"), older = lab && args.removeAll("Q6nano") > 0;
     bool help = args.size() == 1 && (args.first() == "-h" || args.first() == "--help");
     if (args.size() > 1 ||
         (!args.empty() && !lab && !program && !check && !self && !preview && !args.contains("--demo"))) {
         (help ? std::cout : std::cerr)
             << "Q6-Control [--lab | --program | --demo | --check | --self-test | --preview]\n"
-               "  No option    Open the USB dashboard for Q6nanoB 1.2.0.11\n"
-               "  --lab        Edit and test programs in the offline lab\n"
+               "  No option    Open the USB dashboard for Q6nanoB 1.2.0.11 and Q6nano 1.1.0.12\n"
+               "  --lab        Edit and test programs in the offline lab. Add Q6nano for that model\n"
                "  --program    Set values, start tasks and switch the output over USB\n"
                "  --demo       Use simulated data without USB\n"
                "  --check      Query the charger once without changing settings\n"
@@ -770,7 +818,7 @@ int main(int argc, char **argv) {
     app.setStyle("Fusion");
     app.setApplicationName("Q6 Control");
     if (lab || program) {
-        Program panel(lab, labTest);
+        Program panel(lab, labTest, older ? "Q6nano" : "Q6nanoB");
         panel.show();
         return app.exec();
     }

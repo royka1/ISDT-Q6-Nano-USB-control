@@ -41,6 +41,7 @@ class Program : public QWidget {
     QProcess lab;
     QTimer poll, timeout;
     const bool offline, testing;
+    const QString model; // for the lab
     bool busy = false, closed = true, confirming = false, loading = false;
     enum Stage { Link, Model, Catalog, State, Amps, Volts, Supply } stage = Link;
     Act asked = Act::Status;
@@ -94,7 +95,8 @@ class Program : public QWidget {
                                     : QString("Output   %1 V   ·   %2 A        Input   %3 V")
                                           .arg(reading.pack / 1000., 0, 'f', 2)
                                           .arg(reading.current / 1000., 0, 'f', 2)
-                                          .arg(reading.input / 1000., 0, 'f', 2));
+                                          .arg(reading.input / 1000., 0, 'f', 2) +
+                                          (reading.temperature ? QString("        %1 °C").arg(*reading.temperature) : ""));
         for (int i = 0; i < 3; i++) {
             const auto &m = catalog[lastBattery.chemistry][i];
             modes[i]->setText(Plan::task(i) + "\n" +
@@ -529,8 +531,7 @@ class Program : public QWidget {
                 if (python.isEmpty())
                     python = QFileInfo::exists(local) ? local : common;
                 lab.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-                lab.start(python, {"-B", sourceDir() + "/q6/extension/emulate.py",
-                                   "--stdio"});
+                lab.start(python, {"-B", sourceDir() + "/q6/extension/emulate.py", model, "--stdio"});
             } else
                 usb.open();
             message("Checking the charger…");
@@ -781,6 +782,8 @@ class Program : public QWidget {
                 refresh();
                 if (order || queued)
                     poll.start(offline ? 2 : 40);
+                else if (reading.older)
+                    send(Supply, command(Act::Meter));
                 else
                     send(Amps, q6::request(Op::Task));
                 return;
@@ -793,7 +796,10 @@ class Program : public QWidget {
                 send(Supply, q6::request(Op::Input));
                 return;
             case Supply:
-                parse(Op::Input, p, reading);
+                if (reading.older)
+                    parseMeter(p, reading);
+                else
+                    parse(Op::Input, p, reading);
                 refresh();
                 if (queued)
                     next();
@@ -938,7 +944,8 @@ class Program : public QWidget {
     }
 
   public:
-    Program(bool simulated, bool test) : offline(simulated), testing(test) {
+    Program(bool simulated, bool test, QString model = "Q6nanoB")
+        : offline(simulated), testing(test), model(model) {
         if (testing && (!offline || !scratch.isValid()))
             qFatal("Lab tests require isolated offline settings");
         if (testing)
@@ -955,7 +962,9 @@ class Program : public QWidget {
         usb.reply = [this](Bytes p) { receive(p); };
         usb.fail = [this](QString s) {
             fail(stage == Catalog && catalogIndex == 0
-                     ? "This charger’s firmware has no direct USB control. Install Q6nanoB-v1.2.0.11-usb2.fwd first."
+                     ? QString("This charger’s firmware has no direct USB control. ") +
+                           (reading.older ? "For the Q6nano see q6/extension/README.md."
+                                          : "Install Q6nanoB-v1.2.0.11-usb2.fwd first.")
                      : s);
         };
         connect(&lab, &QProcess::readyReadStandardOutput, this, [this] {

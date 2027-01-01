@@ -132,6 +132,13 @@ stock = STOCK.read_bytes()
 raw = ff.Package(stock).plain
 assert hashlib.sha256(raw).hexdigest() == PLAIN
 assert ff.pack(raw) == stock
+# The first Q6 Nano runs from another address and gets its own packages
+older = bytearray(b'\xff' * 0x400)
+struct.pack_into('<2I', older, 0, 0x20001928, 0x08004201)
+struct.pack_into('<I', older, 40, 0x08004100)
+struct.pack_into('<I8s8B2I', older, 0x100, ff.MARKER, b'Q6nano', 1, 0, 0, 2, 1, 1, 0, 12, 0x08004000, 0x3a800)
+older = ff.Package(ff.pack(bytes(older)))
+assert (older.base, older.model, older.version) == (0x08004000, 'Q6nano', (1, 1, 0, 12))
 fails(raw, 'packed first')
 fails(stock[:-128], 'packed first')
 fails(stock[:5000] + bytes([stock[5000] ^ 1]) + stock[5001:], 'checksum')
@@ -161,6 +168,13 @@ for kw, text, touched in [({'model': b'Q6PRO\0\0\0'}, 'Nothing was written', Fal
 
 pkg, c, err = run(USB, action=ff.rehearse)
 assert err is None and c.valid and not c.boot and c.writes == 0 and c.flash == bytes(0x80000)
+for pkg, model in ((older, b'Q6nanoB\0'), (ff.Package(stock), b'Q6nano\0\0')):  # neither fits the other model
+    c = Charger(model=model)
+    try:
+        ff.upload(pkg, c.connect, log=lambda *a, **k: None, settle=0)
+        raise AssertionError('accepted the wrong model')
+    except ff.Error as e:
+        assert 'Nothing was written' in str(e) and not c.boot and c.writes == 0 and c.flash == bytes(0x80000)
 for version, text in ((0, 'stock'), (1, 'version 1'), (2, 'version 2')):
     c = Charger()
     c.extension = version
